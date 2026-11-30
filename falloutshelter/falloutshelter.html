@@ -164,7 +164,12 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
    2) Lunchbox card flip: front and back quads are drawn with Cull Off (NGUI /
       Unlit/Transparent), so mid-rotation both sides are visible at once — a
       hard vertical split with the face on one half and the back on the other.
-      Discard back-facing fragments on those UI/unlit texturing shaders.
+      Do not unconditionally inject if(!gl_FrontFacing) discard into those
+      shared NGUI shaders: NGUI uses Cull Off so flipped widgets stay visible,
+      and BUY MORE's PetCarrier sprite has scale.x = -1 (it vanished). Inject
+      a _CardFlipCull uniform and only discard back faces when the object's Z
+      axis is tilted off the UI plane (a card mid-flip). Face-on and 2D-flipped
+      sprites leave the uniform at 0.
    3) bindBodyTex must not run on Underground/Dweller_direct: that shader
       has many atlas samplers, and rewriting _BodyTex to ACTIVE_TEXTURE
       steals the skin/body from unit 0 (dwellers appear as hair+clothes).
@@ -221,7 +226,7 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
     '}',
   ].join('\n');
 
-  var stats = {petVS:0, petFS:0, cull:0};
+  var stats = {petVS:0, petFS:0, cull:0, cardCull:0, bodySkip:0, texUnit:0};
   self.__lunchboxfix = stats;
 
   function isStubVS(s){
@@ -241,12 +246,13 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
       && s.indexOf('texture(') < 0
       && s.indexOf('_Color') < 0;
   }
-  function addFaceCull(s){
-    if(s.indexOf('gl_FrontFacing') >= 0) return s;
+  function addCardFlipCull(s){
+    if(s.indexOf('_CardFlipCull') >= 0) return s;
     if(s.indexOf('SV_Target0') < 0 && s.indexOf('SV_TARGET0') < 0) return s;
     if(s.indexOf('texture(_MainTex') < 0) return s;
     if(/_LightmapModulation|_TintColor|_RoomExposure|vs_WPOSY|_FoilTex|_BodyTex/.test(s)) return s;
-    var n = s.replace(/void main\s*\(\s*\)\s*\{/, 'void main(){\n    if(!gl_FrontFacing) discard;');
+    var n = s.replace(/void main\s*\(\s*\)\s*\{/,
+      'uniform float _CardFlipCull;\nvoid main(){\n    if(_CardFlipCull > 0.5 && !gl_FrontFacing) discard;');
     if(n !== s) stats.cull++;
     return n;
   }
@@ -254,7 +260,7 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
     if(typeof s !== 'string') return s;
     if(isStubFS(s)){ stats.petFS++; return PET_FS; }
     if(isStubVS(s)){ stats.petVS++; return PET_VS; }
-    return addFaceCull(s);
+    return addCardFlipCull(s);
   }
   [self.WebGLRenderingContext, self.WebGL2RenderingContext].forEach(function(C){
     if(!C) return;
@@ -292,12 +298,38 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
       stats.texUnit = (stats.texUnit || 0) + 1;
     }
   }
+  function objectTiltedFromCamera(gl, p){
+    // Unity WebGL packs the 4 columns of ObjectToWorld as
+    // hlslcc_mtx4x4unity_ObjectToWorld[0]..[3]. Column 2 is the object Z axis.
+    // NGUI widgets live in the UI plane (object Z along world ±Z) even when
+    // scale.x is negative. A lunchbox card mid-flip has object Z in XY.
+    var loc = gl.getUniformLocation(p, 'hlslcc_mtx4x4unity_ObjectToWorld[2]');
+    if(!loc) loc = gl.getUniformLocation(p, 'unity_ObjectToWorld[2]');
+    if(!loc) return false;
+    var z = gl.getUniform(p, loc);
+    if(!z || z.length < 3) return false;
+    var len = Math.sqrt(z[0]*z[0] + z[1]*z[1] + z[2]*z[2]);
+    if(len < 1e-6) return false;
+    return Math.abs(z[2]) / len < 0.92;
+  }
   function wrapDraw(gl){
     if(!gl || gl.__lunchboxDraw) return;
     ['drawElements','drawArrays','drawElementsInstanced','drawArraysInstanced'].forEach(function(name){
       if(typeof gl[name] !== 'function') return;
       var o = gl[name].bind(gl);
-      gl[name] = function(){ bindBodyTex(gl); return o.apply(gl, arguments); };
+      gl[name] = function(){
+        bindBodyTex(gl);
+        var p = gl.getParameter(gl.CURRENT_PROGRAM);
+        if(p){
+          var loc = gl.getUniformLocation(p, '_CardFlipCull');
+          if(loc){
+            var on = objectTiltedFromCamera(gl, p) ? 1 : 0;
+            gl.uniform1f(loc, on);
+            if(on) stats.cardCull = (stats.cardCull || 0) + 1;
+          }
+        }
+        return o.apply(gl, arguments);
+      };
     });
     gl.__lunchboxDraw = true;
   }
