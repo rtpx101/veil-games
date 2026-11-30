@@ -173,6 +173,12 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
    3) bindBodyTex must not run on Underground/Dweller_direct: that shader
       has many atlas samplers, and rewriting _BodyTex to ACTIVE_TEXTURE
       steals the skin/body from unit 0 (dwellers appear as hair+clothes).
+   4) The dummy Shader assets are still POSITION-only, so Unity never binds
+      in_TEXCOORD0 even after the GLSL rewrite. Pet meshes keep UVs in a
+      separate stream-1 buffer (float2, 8 bytes/vert); stream 0 is
+      pos+normal+tangent at stride 40. At draw time, if this program needs
+      _BodyTex and in_TEXCOORD0 is not enabled, bind the paired stream-1
+      buffer. Do not sample offset 24 of stream 0 — that is the tangent.
 */
 (function(){
   var PET_VS = [
@@ -226,7 +232,7 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
     '}',
   ].join('\n');
 
-  var stats = {petVS:0, petFS:0, cull:0, cardCull:0, bodySkip:0, texUnit:0};
+  var stats = {petVS:0, petFS:0, cull:0, cardCull:0, bodySkip:0, texUnit:0, uvBind:0, uvMiss:0, uvPair:0};
   self.__lunchboxfix = stats;
 
   function isStubVS(s){
@@ -312,14 +318,174 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
     if(len < 1e-6) return false;
     return Math.abs(z[2]) / len < 0.92;
   }
+
+  // Track ARRAY_BUFFER uploads so we can pair each pet mesh's stride-40
+  // stream 0 (pos+normal+tangent) with its stream-1 UV buffer (8 * verts).
+  var ARRAY_BUFFER = 0x8892;
+  var BUFFER_SIZE = 0x8764;
+  var VA_ENABLED = 0x8622;
+  var VA_STRIDE = 0x8624;
+  var VA_BUF = 0x889F;
+  var bufList = [];
+  var bufSeq = 0;
+  var posToUV = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var sizeToUV = {};
+  function noteBuf(buf, size){
+    if(!buf || !size) return;
+    bufSeq++;
+    bufList.push({buf:buf, size:size, seq:bufSeq});
+    if(bufList.length > 800) bufList.splice(0, 400);
+    if(size < 128 || size % 8 !== 0) return;
+    for(var i=bufList.length-2, n=0; i>=0 && n<6; i--, n++){
+      var o = bufList[i];
+      var pos = null, uv = null;
+      if(o.size >= 640 && o.size % 40 === 0 && size === (o.size/40)*8){
+        pos = o; uv = {buf:buf, size:size};
+      } else if(size >= 640 && size % 40 === 0 && o.size === (size/40)*8){
+        pos = {buf:buf, size:size}; uv = o;
+      }
+      if(pos && uv){
+        if(posToUV) posToUV.set(pos.buf, uv.buf);
+        sizeToUV[pos.size] = uv.buf;
+        stats.uvPair = (stats.uvPair || 0) + 1;
+        break;
+      }
+    }
+  }
+  function trackBuffers(gl){
+    if(!gl || gl.__petBufTrack) return;
+    var bd = gl.bufferData.bind(gl);
+    gl.bufferData = function(target, data, usage, srcOffset, length){
+      var r = bd.apply(gl, arguments);
+      if(target === ARRAY_BUFFER){
+        var buf = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+        var size = 0;
+        if(typeof length === 'number' && length >= 0) size = length;
+        else if(data && typeof data.byteLength === 'number') size = data.byteLength;
+        else if(typeof data === 'number') size = data;
+        noteBuf(buf, size);
+      }
+      return r;
+    };
+    gl.__petBufTrack = true;
+  }
+  function posBufSize(gl, posBuf){
+    var prev = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+    gl.bindBuffer(ARRAY_BUFFER, posBuf);
+    var s = 0;
+    try{ s = gl.getBufferParameter(ARRAY_BUFFER, BUFFER_SIZE) || 0; }catch(e){}
+    if(prev !== posBuf) gl.bindBuffer(ARRAY_BUFFER, prev);
+    return s;
+  }
+  function findUVBuf(gl, posBuf, posStride){
+    if(!posBuf || !posStride) return null;
+    if(posToUV && posToUV.has(posBuf)) return posToUV.get(posBuf);
+    var posSize = posBufSize(gl, posBuf);
+    if(posSize && sizeToUV[posSize]){
+      var u = sizeToUV[posSize];
+      if(posToUV) posToUV.set(posBuf, u);
+      return u;
+    }
+    if(!posSize || posSize % posStride !== 0) return null;
+    var want = (posSize / posStride) * 8;
+    var hits = [];
+    for(var i=0;i<bufList.length;i++){
+      if(bufList[i].size === want && bufList[i].buf !== posBuf) hits.push(bufList[i].buf);
+    }
+    if(hits.length === 1){
+      if(posToUV) posToUV.set(posBuf, hits[0]);
+      return hits[0];
+    }
+    return null;
+  }
+  // Pet meshes pack stream 0 (pos+normal+tangent, 40 bytes) then stream 1
+  // (float2 UV, 8 bytes) in one buffer, or upload them as siblings.
+  // Layout 52 = 40+8+4 (dog/macaw/drone), 80 = 40+8+32 (cat/rollerbrain).
+  // Exact vertex-buffer sizes for the 5 LogicGenericGUI pet meshes
+  // (stream 0 = 40 bytes; packed 52 = dog/macaw/drone, packed 80 = cat/roller).
+  // 40*N sizes are a bare stream 0 (UVs live in a sibling buffer).
+  var PET_MESH = {
+    3744:{v:72,L:52}, 3536:{v:68,L:52}, 1456:{v:28,L:52},
+    6240:{v:78,L:80}, 6176:{v:77,L:80},
+    2880:{v:72,L:40}, 2720:{v:68,L:40}, 1120:{v:28,L:40},
+    3120:{v:78,L:40}, 3080:{v:77,L:40}
+  };
+  function packedUV(gl, posBuf, posStride, posOff){
+    if(!posBuf || posStride !== 40 || posOff !== 0) return null;
+    var S = posBufSize(gl, posBuf);
+    if(!S) return null;
+    var info = PET_MESH[S];
+    if(info){
+      if(info.L === 40){
+        var uv = findUVBuf(gl, posBuf, 40);
+        if(uv) return {buf:uv, off:0, stride:8, verts:info.v, how:'stream1'};
+        return null;
+      }
+      return {buf:posBuf, off:40*info.v, stride:8, verts:info.v, how:'pack'+info.L};
+    }
+    // Unambiguous generic pack52 (not also a multiple of 40).
+    if(S % 52 === 0 && S % 40 !== 0){
+      var v52 = S / 52;
+      if(v52 >= 16 && 40*v52 + 8*v52 <= S)
+        return {buf:posBuf, off:40*v52, stride:8, verts:v52, how:'pack52'};
+    }
+    if(S % 40 === 0 && (S/40) >= 16){
+      var uv2 = findUVBuf(gl, posBuf, 40);
+      if(uv2) return {buf:uv2, off:0, stride:8, verts:S/40, how:'stream1'};
+    }
+    return null;
+  }
+  function bindPetUV(gl){
+    var p = gl.getParameter(gl.CURRENT_PROGRAM);
+    if(!p) return null;
+    if(!gl.getUniformLocation(p, '_BodyTex')) return null;
+    if(!gl.getUniformLocation(p, '_LightmapModulation')) return null;
+    if(gl.getUniformLocation(p, '_FaceTex')
+      || gl.getUniformLocation(p, '_MainTex')
+      || gl.getUniformLocation(p, '_OutfitTex')
+      || gl.getUniformLocation(p, '_HandsTex')
+      || gl.getUniformLocation(p, '_HairTex')) return null;
+    var uv = gl.getAttribLocation(p, 'in_TEXCOORD0');
+    if(uv < 0) return null;
+    var posBuf = gl.getVertexAttrib(0, VA_BUF);
+    var posStride = gl.getVertexAttrib(0, VA_STRIDE) || 0;
+    var posOff = 0;
+    try{ posOff = gl.getVertexAttribOffset(0, 0x8645); }catch(e){}
+    var packed = packedUV(gl, posBuf, posStride, posOff);
+    if(gl.getVertexAttrib(uv, VA_ENABLED)){
+      if(packed){
+        var eoff = 0;
+        try{ eoff = gl.getVertexAttribOffset(uv, 0x8645); }catch(e){}
+        var ebuf = gl.getVertexAttrib(uv, VA_BUF);
+        if(ebuf === packed.buf && eoff === packed.off) return null;
+      } else {
+        return null;
+      }
+    }
+    if(!packed){
+      stats.uvMiss = (stats.uvMiss || 0) + 1;
+      return null;
+    }
+    var prev = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+    gl.bindBuffer(ARRAY_BUFFER, packed.buf);
+    gl.vertexAttribPointer(uv, 2, gl.FLOAT, false, packed.stride, packed.off);
+    gl.enableVertexAttribArray(uv);
+    if(prev !== packed.buf) gl.bindBuffer(ARRAY_BUFFER, prev);
+    stats.uvBind = (stats.uvBind || 0) + 1;
+    stats.uvHow = packed.how;
+    return uv;
+  }
+
   function wrapDraw(gl){
     if(!gl || gl.__lunchboxDraw) return;
+    trackBuffers(gl);
     ['drawElements','drawArrays','drawElementsInstanced','drawArraysInstanced'].forEach(function(name){
       if(typeof gl[name] !== 'function') return;
       var o = gl[name].bind(gl);
       gl[name] = function(){
         bindBodyTex(gl);
         var p = gl.getParameter(gl.CURRENT_PROGRAM);
+        var uvOn = -1;
         if(p){
           var loc = gl.getUniformLocation(p, '_CardFlipCull');
           if(loc){
@@ -327,8 +493,12 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
             gl.uniform1f(loc, on);
             if(on) stats.cardCull = (stats.cardCull || 0) + 1;
           }
+          var bound = bindPetUV(gl);
+          if(bound !== null && bound !== undefined) uvOn = bound;
         }
-        return o.apply(gl, arguments);
+        var r = o.apply(gl, arguments);
+        if(uvOn >= 0) gl.disableVertexAttribArray(uvOn);
+        return r;
       };
     });
     gl.__lunchboxDraw = true;
