@@ -179,6 +179,15 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
       pos+normal+tangent at stride 40. At draw time, if this program needs
       _BodyTex and in_TEXCOORD0 is not enabled, bind the paired stream-1
       buffer. Do not sample offset 24 of stream 0 — that is the tangent.
+
+   5) After an unbox, ReturnToNormalMode only Play()s Lunchbox_Title
+      (Title/Subtitle scale) and disables TweenRotation. UITweener.OnDisable
+      sets mStarted=false but does not reset mFactor or localRotation, so
+      the letter/starburst stays rotated in idle. The real clip enables the
+      spin at ShowCards / ToggleBigSparkRotation(true) (after drop, not mid-
+      drag). On ReturnToNormalMode, call ResetToBeginning on the two letter
+      tweens (ColliderDragDrop/Background and .../Shadow) once opening-card
+      draws have stopped. Do not target a bare GameObject name "Background".
 */
 (function(){
   var PET_VS = [
@@ -232,7 +241,7 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
     '}',
   ].join('\n');
 
-  var stats = {petVS:0, petFS:0, cull:0, cardCull:0, bodySkip:0, texUnit:0, uvBind:0, uvMiss:0, uvPair:0};
+  var stats = {petVS:0, petFS:0, cull:0, cardCull:0, bodySkip:0, texUnit:0, uvBind:0, uvMiss:0, uvPair:0, letterReset:0};
   self.__lunchboxfix = stats;
 
   function isStubVS(s){
@@ -476,6 +485,43 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
     return uv;
   }
 
+
+  var letterResetTimer = null;
+  var letterResetBackup = null;
+  var letterResetLate = null;
+  function resetLetterSpin(){
+    try{
+      var u = self.unityInstance;
+      if(!u || typeof u.SendMessage !== 'function') return;
+      u.SendMessage('ColliderDragDrop/Background', 'ResetToBeginning', '');
+      u.SendMessage('ColliderDragDrop/Background/Shadow', 'ResetToBeginning', '');
+      stats.letterReset = (stats.letterReset || 0) + 1;
+    }catch(e){}
+  }
+  // Opening-card mid-flips set objectTiltedFromCamera (on=1). Face-up cards
+  // and idle Collection use the same _CardFlipCull shader with on=0, so we
+  // cannot key off the program alone (idle draws it every frame). After the
+  // last mid-flip, ReturnToNormalMode may land a beat later; reset at 0.8s
+  // and again at 2s so the tween is already disabled and the letter is not
+  // left at a leftover mFactor.
+  function scheduleLetterReset(){
+    if(letterResetTimer) clearTimeout(letterResetTimer);
+    letterResetTimer = setTimeout(function(){
+      letterResetTimer = null;
+      resetLetterSpin();
+    }, 800);
+    if(letterResetBackup) clearTimeout(letterResetBackup);
+    letterResetBackup = setTimeout(function(){
+      letterResetBackup = null;
+      resetLetterSpin();
+    }, 2000);
+    if(letterResetLate) clearTimeout(letterResetLate);
+    letterResetLate = setTimeout(function(){
+      letterResetLate = null;
+      resetLetterSpin();
+    }, 6000);
+  }
+
   function wrapDraw(gl){
     if(!gl || gl.__lunchboxDraw) return;
     trackBuffers(gl);
@@ -491,7 +537,7 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
           if(loc){
             var on = objectTiltedFromCamera(gl, p) ? 1 : 0;
             gl.uniform1f(loc, on);
-            if(on) stats.cardCull = (stats.cardCull || 0) + 1;
+            if(on){ stats.cardCull = (stats.cardCull || 0) + 1; scheduleLetterReset(); }
           }
           var bound = bindPetUV(gl);
           if(bound !== null && bound !== undefined) uvOn = bound;
