@@ -165,6 +165,9 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
       Unlit/Transparent), so mid-rotation both sides are visible at once — a
       hard vertical split with the face on one half and the back on the other.
       Discard back-facing fragments on those UI/unlit texturing shaders.
+   3) bindBodyTex must not run on Underground/Dweller_direct: that shader
+      has many atlas samplers, and rewriting _BodyTex to ACTIVE_TEXTURE
+      steals the skin/body from unit 0 (dwellers appear as hair+clothes).
 */
 (function(){
   var PET_VS = [
@@ -270,6 +273,19 @@ HTMLCanvasElement.prototype.getContext=function(t,a){var gl=oGC.apply(this,argum
     var loc = gl.getUniformLocation(p, '_BodyTex');
     if(!loc) return;
     if(gl.getUniformLocation(p, '_MainTex')) return;
+    // Underground/Dweller_direct (and Outline_direct) composites skin, face,
+    // hair and outfit from many atlases. At draw time ACTIVE_TEXTURE is the
+    // last unit Unity bound (often outfit/mask), so pointing _BodyTex at that
+    // unit makes skin and bodies sample the wrong atlas — they vanish, leaving
+    // only hair and clothes. Only the dummy PetShader needs this bind (it has
+    // _BodyTex + _LightmapModulation and no face/outfit samplers).
+    if(gl.getUniformLocation(p, '_FaceTex')
+      || gl.getUniformLocation(p, '_OutfitTex')
+      || gl.getUniformLocation(p, '_HandsTex')
+      || gl.getUniformLocation(p, '_HairTex')){
+      stats.bodySkip = (stats.bodySkip || 0) + 1;
+      return;
+    }
     var want = gl.getParameter(gl.ACTIVE_TEXTURE) - TEXTURE0;
     if(want >= 0 && gl.getUniform(p, loc) !== want){
       gl.uniform1i(loc, want);
